@@ -3,8 +3,6 @@
 No AI calls or background tasks. The browser pages exports and submits reviewed
 groups. Removed rows are snapshotted before deletion, including private fields.
 """
-import hashlib
-import json
 from datetime import datetime, timezone
 
 from fastapi.encoders import jsonable_encoder
@@ -21,19 +19,15 @@ from app.models.service_contact import ServiceContact
 from app.models.service_duplicate_archive import ServiceDuplicateArchive as Archive
 from app.modules.admin.audit.repository import AdminAuditRepository
 from app.modules.admin.service_management.services.category_import import ImportActor
+from app.modules.admin.service_management.services.duplicate_content import PROVENANCE_KEY, fingerprint, merge_content
 
 
 def record_dict(row):
     return jsonable_encoder({c.name: getattr(row, c.name) for c in row.__table__.columns})
 
 
-def fingerprint(records):
-    return hashlib.sha256(json.dumps(records, sort_keys=True, ensure_ascii=False,
-                                     separators=(",", ":")).encode()).hexdigest()
-
-
 def merge_plan(records, keep_id):
-    """Keep one whole record unchanged; archive the others without blending data."""
+    """Describe the merge while retaining the existing ownership checks."""
     keeper = next(r for r in records if r["service"]["id"] == keep_id)
     blocked = []
     base = keeper["service"]
@@ -44,7 +38,7 @@ def merge_plan(records, keep_id):
         for field in ("owner_user_id", "show_owner", "owner_show_profile"):
             if base[field] != other[field]:
                 blocked.append(f"{field} differs for record {other['id']}; reconcile before merging")
-    return {"blocked": sorted(set(blocked)), "operation": "keep_unchanged_archive_others",
+    return {"blocked": sorted(set(blocked)), "operation": "merge_recent_content",
             "keep_id": keep_id,
             "archive_ids": [r["service"]["id"] for r in records if r["service"]["id"] != keep_id],
             "bookmarks": "Move to keeper; retain the earlier date for existing bookmarks",
@@ -165,12 +159,15 @@ class DuplicateHandler:
                 "preview_token": None, "reason": ("بخشی از این موارد قبلاً بایگانی شده‌اند. نسخه‌های فعلی و انتخاب رکورد باقی‌مانده را بررسی کنید. " + group.reason)[:2000]})
             ids = live_ids
         records = await self.snapshots(ids, lock=True)
-        # A preview of the earlier field-combining behavior must not authorize
-        # this operation: staff need to see the new keep-one/discard-other plan.
-        token = fingerprint({"policy": "keep-whole-record-v1", "keep_id": group.keep_id, "records": records})
+        records_token = fingerprint(records)
+        token = fingerprint({"policy": "merge-recent-content-v1", "keep_id": group.keep_id, "records": records_token})
+        keeper_before = next(r for r in records if r["service"]["id"] == group.keep_id)
+        changes, phones, content, provenance = merge_content(records, keeper_before)
         plan = merge_plan(records, group.keep_id)
+        plan["content"] = content
         result = {"keep_id": group.keep_id, "remove_ids": group.remove_ids, "reason": group.reason,
-                  "confidence": group.confidence, "preview_token": token, "records": records, "plan": plan}
+                  "confidence": group.confidence, "preview_token": token, "records_token": records_token,
+                  "records": records, "plan": plan}
         if resolved_ids:
             result.update(requested_group=requested_group, resolved_ids=resolved_ids)
         if preview:
@@ -181,7 +178,6 @@ class DuplicateHandler:
             raise ServiceError("CONFLICT_OCCURRED", "Records changed or preview is missing; preview again before applying", 409)
         if plan["blocked"]:
             raise ServiceError("CONFLICT_OCCURRED", "; ".join(plan["blocked"]), 409)
-        keeper_before = next(r for r in records if r["service"]["id"] == group.keep_id)
         # Full snapshots include every service column, source text, category,
         # contact and bookmark, plus the keeper before the merge. No media is deleted.
         for record in records:
@@ -195,6 +191,15 @@ class DuplicateHandler:
         await self.db.flush()
         # Repoint older archives if today's keeper was itself a previous survivor.
         await self.db.execute(update(Archive).where(Archive.survivor_id.in_(group.remove_ids)).values(survivor_id=group.keep_id))
+        import_data = keeper_before["service"]["import_data"]
+        import_data = dict(import_data) if isinstance(import_data, dict) else {}
+        import_data[PROVENANCE_KEY] = provenance
+        if phones is not None:
+            await self.db.execute(delete(ServiceContact).where(
+                ServiceContact.service_id == group.keep_id, ServiceContact.type == "phone"))
+            self.db.add_all([ServiceContact(service_id=group.keep_id, **phone) for phone in phones])
+        await self.db.execute(update(Service).where(Service.id == group.keep_id).values(
+            **changes, import_data=import_data, updated_at=func.now() if changes or phones is not None else Service.updated_at))
         for record in records:
             if record["service"]["id"] == group.keep_id:
                 continue
@@ -210,6 +215,7 @@ class DuplicateHandler:
         await self.db.execute(delete(Service).where(Service.id.in_(group.remove_ids)))
         await AdminAuditRepository(self.db).record_action(admin_id=self.admin.id, admin_username=self.admin.username,
             action="service.duplicates_merge", target_type="service", target_id=group.keep_id,
-            changes={"removed_ids": group.remove_ids, "reason": group.reason, "preview_token": token},
+            changes={"removed_ids": group.remove_ids, "reason": group.reason, "preview_token": token,
+                     "content_sources": {field: item["evidence"] for field, item in provenance.items()}},
             ip_address=self.ip, user_agent=self.ua)
         return {"keep_id": group.keep_id, "remove_ids": group.remove_ids, "action": "merged"}

@@ -29,6 +29,19 @@ def group(keep=1, remove=None, **kw):
 
 
 class ContractTests(unittest.TestCase):
+    def test_only_the_record_source_is_used_and_url_can_supply_channel_position(self):
+        from app.modules.admin.service_management.services.duplicate_content import telegram_position
+        row = {"source": "telegram", "import_data": {
+            "metadata": {"source_ref": "entry"},
+            "sources": [
+                {"source_ref": "heading", "message_id": 9999, "channel_username": "HamvatanDE"},
+                {"source_ref": "entry", "message_url": "https://t.me/HamvatanDE/1550", "channel_id": "-1001234567890"},
+            ],
+        }}
+        self.assertEqual(telegram_position(row), (["id:1234567890", "name:hamvatande"], 1550))
+        row["external_id"] = "different_channel:1550:1"
+        self.assertEqual(telegram_position(row), ([], None))
+
     def test_overlapping_groups_and_bad_ids_rejected(self):
         for groups in ([group(remove=[1])], [group(), group(keep=3)], [group(remove=[-1])],
                        [group(confidence="certain")], [group(reason="")]):
@@ -42,7 +55,7 @@ class ContractTests(unittest.TestCase):
                 "contacts": [], "categories": [], "bookmarks": []}
         plan = merge_plan([record(1), record(2, show_owner=False)], 1)
         self.assertTrue(plan["blocked"])
-        self.assertEqual(plan["operation"], "keep_unchanged_archive_others")
+        self.assertEqual(plan["operation"], "merge_recent_content")
         self.assertEqual(plan["archive_ids"], [2])
         self.assertNotIn("fill_empty_fields", plan)
         self.assertNotIn("add_contacts", plan)
@@ -108,32 +121,76 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(archive.snapshot["removed"]["service"]["description"], "original " * 2)
         self.assertEqual(archive.snapshot["keeper_before"]["service"]["id"], 1)
         keeper_after = (await self.handler.snapshots([1]))[0]
-        self.assertEqual(keeper_before, keeper_after)
+        self.assertEqual(keeper_before["service"]["external_id"], keeper_after["service"]["external_id"])
+        self.assertEqual(keeper_before["categories"], keeper_after["categories"])
         self.assertEqual(await self.db.scalar(select(func.count()).select_from(ServiceContact).where(ServiceContact.service_id == 1)), 1)
         self.assertEqual(await self.db.scalar(select(func.count()).select_from(ServiceCategory).where(ServiceCategory.service_id == 1)), 1)
         self.assertEqual((await self.run_group(False, payload))["action"], "already_applied")
         self.assertEqual(self.audit_mock.await_count, 1)
 
-    async def test_missing_keeper_fields_stay_empty_and_other_values_are_archived(self):
+    async def test_higher_post_wins_even_with_older_update_and_missing_address_uses_older_post(self):
         await self.db.execute(update(Service).where(Service.id == 1).values(description=None, cover_image_path=None))
-        await self.db.execute(update(Service).where(Service.id == 2).values(cover_image_path="business-covers/2/example.jpg"))
-        # Equivalent Instagram URLs must not produce a second contact on the keeper.
+        earlier_update = datetime.now(timezone.utc) - timedelta(days=1)
+        await self.db.execute(update(Service).where(Service.id == 2).values(
+            external_id="test:2:1", address=None, updated_at=earlier_update,
+            cover_image_path="business-covers/2/example.jpg"))
         self.db.add_all([
             ServiceContact(service_id=1, title="Instagram", type="url", value="https://www.instagram.com/example", platform="instagram", is_visible=True),
             ServiceContact(service_id=2, title="Instagram", type="url", value="https://instagram.com/example", platform="instagram", is_visible=True),
+            ServiceContact(service_id=2, title="Repeated phone", type="phone", value="0049 67890", is_visible=True),
         ])
         await self.db.commit()
-        before = (await self.handler.snapshots([1]))[0]
-        self.assertEqual((await self.run_group(False, await self.previewed()))["action"], "merged")
-        self.assertEqual((await self.handler.snapshots([1]))[0], before)
+        preview = await self.run_group()
+        content = preview["plan"]["content"]
+        self.assertEqual(content["phones"]["basis"], "message_id")
+        self.assertEqual([c["value"] for c in content["phones"]["value"]], ["+4967890"])
+        self.assertEqual(content["location"]["record_id"], 1)
+        self.assertEqual((await self.run_group(False, group(preview_token=preview["preview_token"])))["action"], "merged")
+        saved = (await self.handler.snapshots([1]))[0]
+        self.assertEqual(saved["service"]["address"], "Rhinstraße 72")
+        self.assertEqual(saved["service"]["description"], "original " * 2)
+        self.assertIsNone(saved["service"]["cover_image_path"])
+        self.assertEqual({c["value"] for c in saved["contacts"]}, {"+4967890", "https://www.instagram.com/example"})
         archive = await self.db.get(Archive, 2)
         self.assertEqual(archive.snapshot["removed"]["service"]["cover_image_path"], "business-covers/2/example.jpg")
-        self.assertEqual(len(archive.snapshot["removed"]["contacts"]), 2)
+        self.assertEqual(len(archive.snapshot["removed"]["contacts"]), 3)
+
+    async def test_phone_origin_survives_later_merges_and_missing_newer_phones(self):
+        for sid, external_id in ((1, "test:10:1"), (2, "test:30:1"), (3, "test:20:1")):
+            await self.db.execute(update(Service).where(Service.id == sid).values(external_id=external_id))
+        self.db.add(ServiceContact(service_id=3, title="Phone", type="phone", value="+499999", is_visible=True))
+        await self.db.commit()
+        self.assertEqual((await self.run_group(False, await self.previewed()))["action"], "merged")
+        # Keeper's original identity is post 10, but its phone list came from post 30.
+        preview = await self.run_group(payload=group(remove=[3]))
+        self.assertEqual(preview["plan"]["content"]["phones"]["message_id"], 30)
+        self.assertEqual([c["value"] for c in preview["plan"]["content"]["phones"]["value"]], ["+4967890"])
+        await self.db.execute(update(Service).where(Service.id == 3).values(external_id="test:40:1"))
+        from sqlalchemy import delete
+        await self.db.execute(delete(ServiceContact).where(ServiceContact.service_id == 3))
+        await self.db.commit()
+        preview = await self.run_group(payload=group(remove=[3]))
+        self.assertEqual(preview["plan"]["content"]["phones"]["message_id"], 30)
+
+    async def test_cross_channel_uses_updated_at_and_new_street_drops_old_map_and_postcode(self):
+        earlier = datetime.now(timezone.utc) - timedelta(days=1)
+        await self.db.execute(update(Service).where(Service.id == 1).values(
+            external_id="test:900:1", updated_at=earlier, postal_code="12681",
+            google_maps_url="https://maps.app.goo.gl/old"))
+        await self.db.execute(update(Service).where(Service.id == 2).values(
+            external_id="other:1:1", address="Neue Straße 3"))
+        await self.db.commit()
+        preview = await self.run_group()
+        location = preview["plan"]["content"]["location"]
+        self.assertEqual(location["basis"], "timestamp")
+        self.assertEqual(location["value"]["address"], "Neue Straße 3")
+        self.assertIsNone(location["value"]["postal_code"])
+        self.assertIsNone(location["value"]["google_maps_url"])
 
     async def test_old_field_combining_preview_is_rejected(self):
         from app.modules.admin.service_management.services.duplicates import fingerprint
         records = await self.handler.snapshots([1, 2])
-        old_token = fingerprint({"keep_id": 1, "records": records})
+        old_token = fingerprint({"policy": "keep-whole-record-v1", "keep_id": 1, "records": records})
         result = await self.run_group(False, group(preview_token=old_token))
         self.assertEqual(result["action"], "error")
         self.assertEqual(await self.db.scalar(select(func.count()).select_from(Archive)), 0)

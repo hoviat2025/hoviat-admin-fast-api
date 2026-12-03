@@ -18,7 +18,7 @@ Open **Businesses → Duplicate management** (`/services/duplicates`).
    available; no additional confirmation checkbox. Uncertain matches show a
    keeper choice and an explicit **keep this version and remove the others**
    button. That action fetches a fresh preview internally, respects blocks/stale
-   checks, then applies the chosen whole-record retention without extra UI ticks.
+   checks, then applies the previewed merge.
 5. Retrieve removed records from the private archive section at any time.
 
 The downloadable prompt lives at
@@ -57,12 +57,19 @@ an optional way to divide work, not a guarantee of global duplicate detection.
 - Service rows are locked; preview hashes cover full records, categories,
   contacts and bookmarks. Apply rejects a stale/missing preview. The same import
   advisory lock serializes import and merge operations.
-- The chosen keeper stays entirely unchanged: no descriptions, contacts,
-  categories, media paths, location fields or timestamps are copied or modified.
-  Choose the more complete record first, then the most recently updated record
-  (creation time if update time is unavailable).
-  That choice is made by the AI and reviewed by staff, not silently overridden
-  by a second ranking algorithm on the server.
+- The selected keeper ID survives. The preview shows the chosen title,
+  description, address details and phone list. For a known Telegram channel,
+  the highest message ID wins. Across channels, or without comparable source
+  IDs, the available candidates are ordered by update time then creation time.
+  Missing content can fall back to an earlier record. The preview shows the
+  source of each chosen value.
+- The complete phone list comes from one record. Repeated numbers within that
+  list are removed, with hidden visibility preserved. The address and its map
+  details come from one record. A compatible older street can fill a newer
+  locality-only record. New street details never inherit an old map or postcode.
+- Categories, cover images, publication state, ownership and non-phone contacts
+  follow the keeper. The selected content's provenance stays in private import
+  data so later reviews can compare its original sources.
 - Different owners or owner visibility preferences still block that group.
   Removed records' differing values remain only in their archived snapshots.
   The AI's reason is never used as executable
@@ -81,8 +88,8 @@ an optional way to divide work, not a guarantee of global duplicate detection.
   deleted separately, the archive and source identity remain preserved.
 - A repeated successful group is reported as already applied. Groups overlapping
   a different earlier merge are rejected for fresh review.
-- Preview tokens include the keep-only policy version, so an old preview showing
-  field combination cannot accidentally authorize this changed behavior.
+- Preview tokens include the merge policy version. A preview from the previous
+  cleanup policy must be refreshed before applying.
 
 ## Deployment
 
