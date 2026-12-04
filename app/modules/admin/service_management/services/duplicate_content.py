@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 LOCATION_FIELDS = (
     "address", "postal_code", "city", "city_id", "state", "state_id",
-    "country_code", "latitude", "longitude", "google_maps_url",
+    "country_code", "latitude", "longitude",
 )
 PHONE_FIELDS = ("title", "type", "value", "platform", "display_order", "is_visible")
 PROVENANCE_KEY = "duplicate_content_sources"
@@ -104,7 +104,7 @@ def timestamp(value):
     return datetime.min.replace(tzinfo=timezone.utc)
 
 
-def candidate(record, field, value):
+def candidate(record, field, value, *, legacy_location=None):
     row = record["service"]
     channels, message_id = telegram_position(row)
     evidence = {"id": row["id"], "channels": channels, "message_id": message_id,
@@ -113,8 +113,14 @@ def candidate(record, field, value):
     data = row.get("import_data")
     prior = data.get(PROVENANCE_KEY, {}) if isinstance(data, dict) else {}
     saved = prior.get(field) if isinstance(prior, dict) else None
+    if legacy_location is not None and field == "google_maps_url" and saved is None:
+        old_location = prior.get("location") if isinstance(prior, dict) else None
+        if (isinstance(old_location, dict) and isinstance(old_location.get("evidence"), dict)
+                and old_location.get("digest") == fingerprint(legacy_location)):
+            evidence = old_location["evidence"]
     if isinstance(saved, dict):
-        if saved.get("digest") == digest and isinstance(saved.get("evidence"), dict):
+        matches_legacy = field == "location" and legacy_location is not None and saved.get("digest") == fingerprint(legacy_location)
+        if (saved.get("digest") == digest or matches_legacy) and isinstance(saved.get("evidence"), dict):
             evidence = saved["evidence"]
         else:
             # An edit replaced a previously selected value. Its timestamp is
@@ -169,9 +175,19 @@ def compatible_location(primary, other):
                for k in ("country_code", "state", "city", "postal_code", "city_id", "state_id"))
 
 
-def precise_location(location):
-    return bool(has_value(location["address"]) or has_value(location["google_maps_url"]) or
-                (location["latitude"] is not None and location["longitude"] is not None))
+def has_address_text(location):
+    address = location["address"]
+    return has_value(address) and not re.fullmatch(r"https?://\S+", address.strip(), flags=re.IGNORECASE)
+
+
+def compatible_map(location, donor):
+    if not compatible_location(location, donor):
+        return False
+    if has_address_text(location) and has_address_text(donor):
+        if location["address"].strip().casefold() != donor["address"].strip().casefold():
+            return False
+    return all(location[key] is None or donor[key] is None or location[key] == donor[key]
+               for key in ("latitude", "longitude"))
 
 
 def merge_content(records, keeper):
@@ -179,17 +195,17 @@ def merge_content(records, keeper):
     base = keeper["service"]
     changes, preview, provenance = {}, {}, {}
 
-    def select_value(field, current, candidates, empty, label=None):
+    def select_value(field, current, candidates, preferred=None):
         if not candidates:
             return current
         value, evidence, basis = choose(candidates)
-        if empty is not None and not empty(value):
-            fallback = [item for item in candidates if empty(item[0]) and compatible_location(value, item[0])]
+        if preferred is not None and not preferred(value):
+            fallback = [item for item in candidates if preferred(item[0]) and compatible_location(value, item[0])]
             if fallback:
                 value, evidence, basis = choose(fallback)
                 basis = "address_fallback"
-        preview[label or field] = {"value": value, "record_id": evidence["id"], "basis": basis,
-                                   "message_id": evidence["message_id"]}
+        preview[field] = {"value": value, "record_id": evidence["id"], "basis": basis,
+                          "message_id": evidence["message_id"]}
         provenance[field] = {"digest": fingerprint(value), "evidence": evidence}
         return value
 
@@ -199,25 +215,44 @@ def merge_content(records, keeper):
             candidates = [candidate(r, field, {"description": value, "description_original": r["service"].get("description_original")})
                           for r, value in values if has_value(value)]
             current = {key: base.get(key) for key in ("description", "description_original")}
-            chosen = select_value(field, current, candidates, None)
+            chosen = select_value(field, current, candidates)
             changes.update({key: value for key, value in chosen.items() if value != current[key]})
         else:
             current = base.get(field)
-            chosen = select_value(field, current, [candidate(r, field, value) for r, value in values if has_value(value)], None)
+            chosen = select_value(field, current, [candidate(r, field, value) for r, value in values if has_value(value)])
             if chosen != current:
                 changes[field] = chosen
 
-    def location(r):
-        return {key: r["service"].get(key) for key in LOCATION_FIELDS}
+    def location(record):
+        return {key: record["service"].get(key) for key in LOCATION_FIELDS}
+
+    locations, maps = [], []
+    for record in records:
+        fields = location(record)
+        link = record["service"].get("google_maps_url")
+        legacy_location = {**fields, "google_maps_url": link}
+        if not has_address_text(fields):
+            fields["address"] = None
+        if any(map(has_value, fields.values())):
+            locations.append(candidate(record, "location", fields, legacy_location=legacy_location))
+        if has_value(link):
+            maps.append((fields, candidate(record, "google_maps_url", link, legacy_location=legacy_location)))
 
     current_location = location(keeper)
-    locations = [candidate(r, "location", location(r)) for r in records if any(map(has_value, location(r).values()))]
-    chosen_location = select_value("location", current_location, locations, precise_location)
+    chosen_location = select_value("location", {}, locations, has_address_text)
+    # A map URL is never evidence that address text exists. Select it
+    # independently, excluding links attached to a conflicting location.
     changes.update({key: value for key, value in chosen_location.items() if value != current_location[key]})
+    if not chosen_location and current_location["address"] is not None:
+        changes["address"] = None
+    compatible_maps = [item for fields, item in maps if compatible_map(chosen_location or current_location, fields)]
+    chosen_map = select_value("google_maps_url", None, compatible_maps)
+    if chosen_map != base.get("google_maps_url"):
+        changes["google_maps_url"] = chosen_map
 
     lists = [(r, phone_list(r["contacts"])) for r in records]
     current_phones = phone_list(keeper["contacts"])
-    selected = select_value("phones", current_phones, [candidate(r, "phones", phones) for r, phones in lists if phones], None)
+    selected = select_value("phones", current_phones, [candidate(r, "phones", phones) for r, phones in lists if phones])
     hidden = {phone_key(c["value"]) for _, phones in lists for c in phones if not c["is_visible"]}
     phones = {}
     for contact in selected:

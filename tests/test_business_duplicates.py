@@ -19,6 +19,7 @@ from app.models.service_category import ServiceCategory
 from app.models.service_bookmark import ServiceBookmark
 from app.models.service_duplicate_archive import ServiceDuplicateArchive as Archive
 from app.modules.admin.service_management.schemas.duplicates import DuplicateBatch
+from app.modules.admin.service_management.services.duplicate_content import fingerprint
 from app.modules.admin.service_management.services.duplicates import DuplicateHandler, merge_plan
 from app.modules.admin.service_management.schemas.import_businesses import BusinessImportBatch
 from app.modules.admin.service_management.services.business_import import BusinessImporter
@@ -185,10 +186,33 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(location["basis"], "timestamp")
         self.assertEqual(location["value"]["address"], "Neue Straße 3")
         self.assertIsNone(location["value"]["postal_code"])
-        self.assertIsNone(location["value"]["google_maps_url"])
+        self.assertNotIn("google_maps_url", preview["plan"]["content"])
+        result = await self.run_group(False, group(preview_token=preview["preview_token"]))
+        self.assertEqual(result["action"], "merged")
+        self.assertIsNone((await self.db.get(Service, 1)).google_maps_url)
+
+    async def test_map_link_and_address_text_survive_from_different_posts(self):
+        link = "https://www.google.com/maps/search/?api=1&query=Example+Berlin"
+        await self.db.execute(update(Service).where(Service.id == 2).values(
+            external_id="test:2:1", address=None, google_maps_url=link))
+        await self.db.commit()
+        preview = await self.run_group()
+        content = preview["plan"]["content"]
+        self.assertEqual(content["location"]["value"]["address"], "Rhinstraße 72")
+        self.assertEqual(content["location"]["record_id"], 1)
+        self.assertEqual(content["google_maps_url"]["value"], link)
+        self.assertEqual(content["google_maps_url"]["record_id"], 2)
+        earlier_token = fingerprint({
+            "policy": "merge-recent-content-v1", "keep_id": 1, "records": preview["records_token"],
+        })
+        self.assertEqual((await self.run_group(False, group(preview_token=earlier_token)))["action"], "error")
+        result = await self.run_group(False, group(preview_token=preview["preview_token"]))
+        self.assertEqual(result["action"], "merged")
+        saved = await self.db.get(Service, 1)
+        self.assertEqual(saved.address, "Rhinstraße 72")
+        self.assertEqual(saved.google_maps_url, link)
 
     async def test_old_field_combining_preview_is_rejected(self):
-        from app.modules.admin.service_management.services.duplicates import fingerprint
         records = await self.handler.snapshots([1, 2])
         old_token = fingerprint({"policy": "keep-whole-record-v1", "keep_id": 1, "records": records})
         result = await self.run_group(False, group(preview_token=old_token))

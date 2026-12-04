@@ -64,9 +64,10 @@ an optional way to divide work, not a guarantee of global duplicate detection.
   Missing content can fall back to an earlier record. The preview shows the
   source of each chosen value.
 - The complete phone list comes from one record. Repeated numbers within that
-  list are removed, with hidden visibility preserved. The address and its map
-  details come from one record. A compatible older street can fill a newer
-  locality-only record. New street details never inherit an old map or postcode.
+  list are removed, with hidden visibility preserved. A compatible older street
+  can supply missing address text. A Google Maps link is selected separately
+  and displayed with its own source. Links attached to conflicting locations
+  are excluded.
 - Categories, cover images, publication state, ownership and non-phone contacts
   follow the keeper. The selected content's provenance stays in private import
   data so later reviews can compare its original sources.

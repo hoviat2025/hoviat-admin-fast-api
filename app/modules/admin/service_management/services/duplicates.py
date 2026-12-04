@@ -160,7 +160,7 @@ class DuplicateHandler:
             ids = live_ids
         records = await self.snapshots(ids, lock=True)
         records_token = fingerprint(records)
-        token = fingerprint({"policy": "merge-recent-content-v1", "keep_id": group.keep_id, "records": records_token})
+        token = fingerprint({"policy": "merge-recent-content-v2", "keep_id": group.keep_id, "records": records_token})
         keeper_before = next(r for r in records if r["service"]["id"] == group.keep_id)
         changes, phones, content, provenance = merge_content(records, keeper_before)
         plan = merge_plan(records, group.keep_id)
