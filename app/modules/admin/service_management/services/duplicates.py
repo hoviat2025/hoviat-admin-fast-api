@@ -160,9 +160,9 @@ class DuplicateHandler:
             ids = live_ids
         records = await self.snapshots(ids, lock=True)
         records_token = fingerprint(records)
-        token = fingerprint({"policy": "merge-recent-content-v2", "keep_id": group.keep_id, "records": records_token})
+        token = fingerprint({"policy": "merge-recent-content-v3", "keep_id": group.keep_id, "records": records_token})
         keeper_before = next(r for r in records if r["service"]["id"] == group.keep_id)
-        changes, phones, content, provenance = merge_content(records, keeper_before)
+        changes, contact_changes, content, provenance = merge_content(records, keeper_before)
         plan = merge_plan(records, group.keep_id)
         plan["content"] = content
         result = {"keep_id": group.keep_id, "remove_ids": group.remove_ids, "reason": group.reason,
@@ -194,12 +194,14 @@ class DuplicateHandler:
         import_data = keeper_before["service"]["import_data"]
         import_data = dict(import_data) if isinstance(import_data, dict) else {}
         import_data[PROVENANCE_KEY] = provenance
-        if phones is not None:
+        replaced_ids = [contact_id for ids, _ in contact_changes for contact_id in ids]
+        if replaced_ids:
             await self.db.execute(delete(ServiceContact).where(
-                ServiceContact.service_id == group.keep_id, ServiceContact.type == "phone"))
-            self.db.add_all([ServiceContact(service_id=group.keep_id, **phone) for phone in phones])
+                ServiceContact.service_id == group.keep_id, ServiceContact.id.in_(replaced_ids)))
+        self.db.add_all([ServiceContact(service_id=group.keep_id, **contact)
+                         for _, contacts in contact_changes for contact in contacts])
         await self.db.execute(update(Service).where(Service.id == group.keep_id).values(
-            **changes, import_data=import_data, updated_at=func.now() if changes or phones is not None else Service.updated_at))
+            **changes, import_data=import_data, updated_at=func.now() if changes or contact_changes else Service.updated_at))
         for record in records:
             if record["service"]["id"] == group.keep_id:
                 continue

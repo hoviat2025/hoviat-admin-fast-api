@@ -10,7 +10,7 @@ LOCATION_FIELDS = (
     "address", "postal_code", "city", "city_id", "state", "state_id",
     "country_code", "latitude", "longitude",
 )
-PHONE_FIELDS = ("title", "type", "value", "platform", "display_order", "is_visible")
+CONTACT_FIELDS = ("title", "type", "value", "platform", "display_order", "is_visible")
 PROVENANCE_KEY = "duplicate_content_sources"
 
 
@@ -88,9 +88,28 @@ def phone_key(value):
     return digits or value
 
 
-def phone_list(contacts):
-    return [{field: c[field] for field in PHONE_FIELDS}
-            for c in contacts if c["type"] == "phone" and has_value(c["value"])]
+def contact_method(contact):
+    """Keep contact methods distinct even if they use the same number."""
+    kind = contact["type"]
+    platform = (contact.get("platform") or "").strip().casefold()
+    title = re.sub(r"[\s_\-\u200c]+", "", contact["title"].casefold())
+    if not platform or (kind == "phone" and platform in {"phone", "mobile", "landline"}):
+        if title in {"sms", "textmessage", "پیامک", "اساماس"}:
+            return "sms"
+        if title in {"whatsapp", "واتساپ", "واتسپ"}:
+            return "whatsapp"
+        if kind == "url" and title in {"website", "web", "وبسایت", "سایت", "وبگاه"}:
+            return "website"
+        return "phones" if kind == "phone" else f"type:{kind}"
+    return {"web": "website", "text": "sms", "text_message": "sms",
+            "email": "type:email", "url": "type:url", "username": "type:username"}.get(platform, platform)
+
+
+def contact_value_key(contact):
+    value = contact["value"].strip()
+    if contact["type"] == "phone":
+        return phone_key(value)
+    return value
 
 
 def timestamp(value):
@@ -250,16 +269,37 @@ def merge_content(records, keeper):
     if chosen_map != base.get("google_maps_url"):
         changes["google_maps_url"] = chosen_map
 
-    lists = [(r, phone_list(r["contacts"])) for r in records]
-    current_phones = phone_list(keeper["contacts"])
-    selected = select_value("phones", current_phones, [candidate(r, "phones", phones) for r, phones in lists if phones])
-    hidden = {phone_key(c["value"]) for _, phones in lists for c in phones if not c["is_visible"]}
-    phones = {}
-    for contact in selected:
-        key = phone_key(contact["value"])
-        phones.setdefault(key, {**contact, "is_visible": key not in hidden})
-    selected = list(phones.values())
-    if "phones" in preview:
-        preview["phones"]["value"] = selected
-        provenance["phones"]["digest"] = fingerprint(selected)
-    return changes, selected if selected != current_phones else None, preview, provenance
+    by_method = {}
+    keeper_contacts = {}
+    for record in records:
+        contacts = {}
+        for contact in record["contacts"]:
+            method = contact_method(contact)
+            if record is keeper:
+                keeper_contacts.setdefault(method, []).append(contact)
+            if has_value(contact["value"]):
+                contacts.setdefault(method, []).append({key: contact[key] for key in CONTACT_FIELDS})
+        for method, entries in contacts.items():
+            by_method.setdefault(method, []).append((record, entries))
+
+    contact_changes = []
+    other_contacts = {}
+    for method, candidates in sorted(by_method.items()):
+        field = "phones" if method == "phones" else f"contacts:{method}"
+        current = keeper_contacts.get(method, [])
+        entries = select_value(field, [], [candidate(r, field, rows) for r, rows in candidates])
+        hidden = {contact_value_key(c) for _, rows in candidates for c in rows if not c["is_visible"]}
+        unique = {}
+        for contact in entries:
+            key = contact_value_key(contact)
+            unique.setdefault(key, {**contact, "is_visible": key not in hidden})
+        selected = list(unique.values())
+        preview[field]["value"] = selected
+        provenance[field]["digest"] = fingerprint(selected)
+        if method != "phones":
+            other_contacts[method] = preview.pop(field)
+        if selected != [{key: c[key] for key in CONTACT_FIELDS} for c in current]:
+            contact_changes.append(([c["id"] for c in current], selected))
+    if other_contacts:
+        preview["other_contacts"] = other_contacts
+    return changes, contact_changes, preview, provenance

@@ -151,7 +151,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved["service"]["address"], "Rhinstraße 72")
         self.assertEqual(saved["service"]["description"], "original " * 2)
         self.assertIsNone(saved["service"]["cover_image_path"])
-        self.assertEqual({c["value"] for c in saved["contacts"]}, {"+4967890", "https://www.instagram.com/example"})
+        self.assertEqual({c["value"] for c in saved["contacts"]}, {"+4967890", "https://instagram.com/example"})
         archive = await self.db.get(Archive, 2)
         self.assertEqual(archive.snapshot["removed"]["service"]["cover_image_path"], "business-covers/2/example.jpg")
         self.assertEqual(len(archive.snapshot["removed"]["contacts"]), 3)
@@ -173,6 +173,31 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         preview = await self.run_group(payload=group(remove=[3]))
         self.assertEqual(preview["plan"]["content"]["phones"]["message_id"], 30)
 
+    async def test_contact_methods_use_newer_values_with_fallback_and_keep_shared_sms_whatsapp_number(self):
+        await self.db.execute(update(Service).where(Service.id == 2).values(external_id="test:2:1"))
+        self.db.add_all([
+            ServiceContact(service_id=1, title="وب‌سایت", type="url", platform="website", value="https://example.com/"),
+            ServiceContact(service_id=1, title="Instagram", type="url", platform="instagram", value="https://instagram.com/older"),
+            ServiceContact(service_id=2, title="Instagram", type="url", platform="instagram", value="https://instagram.com/newer"),
+            ServiceContact(service_id=2, title="پیامک", type="phone", value="+491234"),
+            ServiceContact(service_id=2, title="واتساپ", type="phone", platform="whatsapp", value="+491234"),
+        ])
+        await self.db.commit()
+        # Keep the newer record, which has no website of its own.
+        preview = await self.run_group(payload=group(keep=2, remove=[1]))
+        content = preview["plan"]["content"]
+        methods = content["other_contacts"]
+        self.assertEqual(methods["website"]["record_id"], 1)
+        self.assertEqual(methods["instagram"]["record_id"], 2)
+        self.assertEqual(methods["sms"]["value"][0]["value"], methods["whatsapp"]["value"][0]["value"])
+        self.assertEqual([c["value"] for c in content["phones"]["value"]], ["+4967890"])
+        applied = await self.run_group(False, group(keep=2, remove=[1], preview_token=preview["preview_token"]))
+        self.assertEqual(applied["action"], "merged")
+        saved = (await self.handler.snapshots([2]))[0]
+        self.assertEqual({(c["title"], c["value"]) for c in saved["contacts"]}, {
+            ("Phone", "+4967890"), ("وب‌سایت", "https://example.com/"),
+            ("Instagram", "https://instagram.com/newer"), ("پیامک", "+491234"), ("واتساپ", "+491234"),
+        })
     async def test_cross_channel_uses_updated_at_and_new_street_drops_old_map_and_postcode(self):
         earlier = datetime.now(timezone.utc) - timedelta(days=1)
         await self.db.execute(update(Service).where(Service.id == 1).values(

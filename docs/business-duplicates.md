@@ -68,8 +68,11 @@ an optional way to divide work, not a guarantee of global duplicate detection.
   can supply missing address text. A Google Maps link is selected separately
   and displayed with its own source. Links attached to conflicting locations
   are excluded.
-- Categories, cover images, publication state, ownership and non-phone contacts
-  follow the keeper. The selected content's provenance stays in private import
+- Website, SMS, WhatsApp, email and other contact methods each use the newest
+  record with entries for that method. SMS and WhatsApp may share a number.
+  The preview shows all selected methods and their sources.
+- Categories, cover images, publication state and ownership follow the keeper.
+  The selected content's provenance stays in private import
   data so later reviews can compare its original sources.
 - Different owners or owner visibility preferences still block that group.
   Removed records' differing values remain only in their archived snapshots.
