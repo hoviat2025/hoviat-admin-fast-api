@@ -9,6 +9,7 @@ from app.core.exceptions import ServiceError
 from app.models.service import Service
 from app.models.service_duplicate_archive import ServiceDuplicateArchive
 from app.modules.admin.service_management.services.admin_service_service import AdminServiceManagementService
+from app.modules.services.repositories.city import CityLookupError
 from app.modules.services.schemas.service_requests import ServiceAggregateSaveRequest, ServiceCategoryInput
 from app.modules.services.services.service_service import ServiceService
 from app.modules.admin.service_management.services.category_import import CategoryResolver, DeferredCommit, ImportActor
@@ -43,7 +44,10 @@ class BusinessImporter:
                 message = (exc.message if isinstance(exc, ServiceError) else
                            str(exc) if isinstance(exc, ValidationError) else
                            "Database conflict; preview again and retry this entry")
-                results.append({"external_id": row.service.external_id, "action": "error", "message": message})
+                result = {"external_id": row.service.external_id, "action": "error", "message": message}
+                if isinstance(exc, CityLookupError):
+                    result["city_issue"] = exc.details
+                results.append(result)
         return {"preview": batch.preview, "results": results}
 
     async def _row(self, batch, row):

@@ -65,6 +65,16 @@ class AdminServiceManagementService:
         await self.db.commit()
         return {"id": city.id, "state_id": city.state_id, "name": city.name, "aliases": city.aliases}
 
+    async def add_city_alias(self, city_id, payload, admin, ip_address=None, user_agent=None):
+        from app.modules.services.repositories.city import CityRepository
+        city, changed = await CityRepository(self.db).add_alias(city_id, payload.alias)
+        if changed:
+            await self._hook(admin, "location.city_alias_add", "city", ip_address, user_agent,
+                             changes=payload.model_dump())(city.id)
+        result = {"id": city.id, "state_id": city.state_id, "name": city.name, "aliases": city.aliases}
+        await self.db.commit()
+        return result
+
     async def replace_cover_image(
         self, service_id: int, file: UploadFile, expected_updated_at: datetime,
         admin: Admin, ip_address: Optional[str] = None, user_agent: Optional[str] = None,

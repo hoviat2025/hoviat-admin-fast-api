@@ -37,7 +37,8 @@ from app.modules.services.schemas.service_requests import (
     ServiceUpdateRequest,
 )
 from app.modules.services.schemas.service_responses import ServiceResponse
-from app.modules.services.schemas.location_requests import CityCreateRequest
+from app.modules.services.schemas.location_requests import CityAliasRequest, CityCreateRequest
+from app.modules.services.repositories.city import CityRepository
 
 router = APIRouter()
 
@@ -118,6 +119,21 @@ async def create_location_city(
 ):
     ip, ua = _client(request)
     return StandardResponse.success(data=await service.create_city(payload, admin, ip, ua))
+
+
+@router.get("/locations/catalogue", dependencies=[Depends(require_write_users_permission)])
+async def admin_location_catalogue(db=Depends(get_db)):
+    return StandardResponse.success(data=await CityRepository(db).active_catalogue())
+
+
+@router.post("/locations/cities/{city_id}/aliases", dependencies=[Depends(require_write_users_permission)])
+async def add_location_city_alias(
+    city_id: int, payload: CityAliasRequest, request: Request,
+    admin: Admin = Depends(require_write_users_permission),
+    service: AdminServiceManagementService = Depends(get_admin_service_management_service),
+):
+    ip, ua = _client(request)
+    return StandardResponse.success(data=await service.add_city_alias(city_id, payload, admin, ip, ua))
 
 
 def _client(request: Request):

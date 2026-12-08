@@ -24,12 +24,14 @@ from app.models.service import Service
 from app.models.admin import Admin
 from app.models.admin_audit_log import AdminAuditLog
 from app.models.category import Category
+from app.models.country_state import CountryState
 from app.models.service_bookmark import ServiceBookmark  # register reset dependencies
 from app.modules.admin.service_management.schemas.import_businesses import BusinessImportBatch, BusinessImportRow, CategoryImportBatch
 from app.modules.admin.service_management.services.business_import import BusinessImporter
 from app.modules.admin.service_management.services.category_import import CategoryImporter
 from app.modules.services.map_links import clean_google_maps_url
 from app.modules.services.public.serialization import to_public_service
+from app.modules.services.repositories.city import CityRepository
 from app.modules.sns.owned_services.schemas import OwnedServiceResponse
 
 
@@ -231,6 +233,42 @@ class ImportDatabaseTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ServiceError):
             await importer.run(CategoryImportBatch(definitions=missing, keys=["missing-child"], preview=False))
         self.assertEqual(await self.db.scalar(select(func.count()).select_from(Category)), 2)
+
+    async def test_unknown_city_can_be_registered_then_imported_by_alias(self):
+        state = CountryState(country_code="DE", name="Rheinland-Pfalz", slug="de-rheinland-pfalz")
+        self.db.add(state)
+        await self.db.flush()
+        state_id = state.id
+        await self.db.commit()
+        row = sample()
+        row["service"].update(country_code="DE", city="ورمس", postal_code="67547")
+
+        result = await self.importer.run(self.batch(row=row))
+        self.assertEqual(result["results"][0]["city_issue"], {
+            "reason": "unknown", "country_code": "DE", "state": None, "city": "ورمس",
+        })
+        self.assertEqual(await self.db.scalar(select(func.count()).select_from(Service)), 0)
+        await self.db.rollback()
+
+        cities = CityRepository(self.db)
+        worm = await cities.create(state_id, "Worms", [])
+        worm_id = worm.id
+        city, changed = await cities.add_alias(worm_id, "ورمس")
+        self.assertTrue(changed)
+        self.assertEqual(city.aliases, ["ورمس"])
+        _, changed = await cities.add_alias(worm_id, "ورمس")
+        self.assertFalse(changed)
+        await self.db.commit()
+
+        result = await self.importer.run(self.batch(preview=False, row=row))
+        self.assertEqual(result["results"][0]["action"], "created", result)
+        saved = await self.db.get(Service, result["results"][0]["service_id"])
+        self.assertEqual((saved.city_id, saved.city, saved.state), (worm_id, "Worms", "Rheinland-Pfalz"))
+
+        other = await cities.create(state_id, "Trier", [])
+        with self.assertRaises(ServiceError) as conflict:
+            await cities.add_alias(other.id, "ورمس")
+        self.assertEqual(conflict.exception.status_code, 409)
 
     async def test_reset_sql_only_empties_directory(self):
         await self.importer.run(self.batch(preview=False))

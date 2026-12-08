@@ -1,6 +1,11 @@
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
+class CityAliasRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    alias: str = Field(min_length=1, max_length=150)
+
+
 class CityCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     state_id: int = Field(gt=0)
